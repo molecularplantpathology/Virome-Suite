@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.stats import spearmanr
@@ -36,8 +36,13 @@ def clr_transform(counts: np.ndarray, pseudocount: float = 0.5) -> np.ndarray:
     return log_c - np.mean(log_c, axis=1, keepdims=True)
 
 
-def compute_sparcc_matrix(counts: np.ndarray, pseudocount: float = 0.5) -> np.ndarray:
-    """Positive-floored SparCC compositional correlation estimator (`P0-VN-2`)."""
+def compute_sparcc_matrix(
+    counts: np.ndarray,
+    pseudocount: float = 0.5,
+    max_iter: int = 10,
+    exclude_threshold: float = 0.10,
+) -> np.ndarray:
+    """Iterative positive-floored SparCC compositional correlation estimator (`P0-VN-2`, Friedman & Alm 2012)."""
     c_adj = np.asarray(counts, dtype=float) + float(pseudocount)
     log_c = np.log(np.maximum(c_adj, 1e-12))
     clr_mat = log_c - np.mean(log_c, axis=1, keepdims=True)
@@ -50,35 +55,77 @@ def compute_sparcc_matrix(counts: np.ndarray, pseudocount: float = 0.5) -> np.nd
     # Aitchison log-ratio variation matrix t_ij = Var(ln(x_i / x_j))
     diff = log_c[:, :, None] - log_c[:, None, :]
     t_mat = np.var(diff, axis=0, ddof=1)
-    t_row_sums = np.sum(t_mat, axis=1)
-    total_t = float(np.sum(t_row_sums))
-
     clr_vars = np.var(clr_mat, axis=0, ddof=1)
-    raw_omega2 = (t_row_sums - (total_t / (2.0 * float(p_taxa - 1)))) / float(p_taxa - 2)
-    # Positive floor prevents negative basis variance -> NaN (`P0-VN-2`)
-    omega2 = np.maximum(np.maximum(0.10 * clr_vars, 1e-6), raw_omega2)
-    omega = np.sqrt(omega2)
 
-    denom = 2.0 * np.outer(omega, omega)
-    r_sparcc = (omega2[:, None] + omega2[None, :] - t_mat) / np.maximum(denom, 1e-12)
-    r_sparcc = np.clip(r_sparcc, -1.0, 1.0)
-    np.fill_diagonal(r_sparcc, 1.0)
+    # Iterative strong-pair exclusion prevents basis-variance distortion on small-p or dense blocks
+    excluded = np.zeros((p_taxa, p_taxa), dtype=bool)
+    np.fill_diagonal(excluded, True)
+    r_sparcc = np.eye(p_taxa, dtype=float)
+
+    for _ in range(max_iter):
+        mask = ~excluded
+        if np.any(mask.sum(axis=1) < 2):
+            break
+        deg = mask.sum(axis=1).astype(float)
+        m_lin = np.diag(deg) + mask.astype(float)
+        rhs = (t_mat * mask).sum(axis=1)
+        try:
+            raw_omega2 = np.linalg.solve(m_lin, rhs)
+        except np.linalg.LinAlgError:
+            raw_omega2 = np.linalg.lstsq(m_lin, rhs, rcond=None)[0]
+        # Positive floor prevents negative basis variance -> NaN (`P0-VN-2`)
+        omega2 = np.maximum(np.maximum(0.20 * clr_vars, 1e-6), raw_omega2)
+        omega = np.sqrt(omega2)
+
+        denom = 2.0 * np.outer(omega, omega)
+        r_sparcc = (omega2[:, None] + omega2[None, :] - t_mat) / np.maximum(denom, 1e-12)
+        r_sparcc = np.clip(r_sparcc, -1.0, 1.0)
+        np.fill_diagonal(r_sparcc, 1.0)
+
+        cand = np.abs(r_sparcc) * mask
+        i_max, j_max = np.unravel_index(np.argmax(cand), cand.shape)
+        if cand[i_max, j_max] <= exclude_threshold:
+            break
+        if mask[i_max].sum() <= 2 or mask[j_max].sum() <= 2:
+            break
+        excluded[i_max, j_max] = True
+        excluded[j_max, i_max] = True
+
     return r_sparcc
 
 
-def compute_shrinkage_partial_corr(clr_mat: np.ndarray, alpha: float = 0.15) -> np.ndarray:
-    """Correlation-scaled shrinkage precision matrix partial correlation (`P1-VN-3`)."""
-    p_taxa = clr_mat.shape[1]
+def compute_shrinkage_partial_corr(clr_mat: np.ndarray, alpha: Optional[float] = None) -> np.ndarray:
+    """Schafer-Strimmer (2005) optimal shrinkage precision matrix partial correlation (`P1-VN-3`)."""
+    n_samples, p_taxa = clr_mat.shape
     if p_taxa < 2:
         return np.ones((p_taxa, p_taxa), dtype=float)
 
     stds = np.std(clr_mat, axis=0, ddof=1)
     safe_stds = np.where(stds > 1e-12, stds, 1.0)
     z_mat = (clr_mat - np.mean(clr_mat, axis=0, keepdims=True)) / safe_stds
-    r_corr = (z_mat.T @ z_mat) / float(max(1, clr_mat.shape[0] - 1))
+    r_corr = (z_mat.T @ z_mat) / float(max(1, n_samples - 1))
     np.fill_diagonal(r_corr, 1.0)
 
-    shrunk = (1.0 - alpha) * r_corr + alpha * np.eye(p_taxa)
+    if alpha is None:
+        # Optimal analytical correlation shrinkage intensity lambda* (Schafer & Strimmer 2005)
+        if n_samples > 2:
+            w_arr = z_mat[:, :, None] * z_mat[:, None, :]
+            w_bar = np.mean(w_arr, axis=0)
+            var_r = (n_samples / float((n_samples - 1) ** 3)) * np.sum(
+                (w_arr - w_bar[None, :, :]) ** 2, axis=0
+            )
+            np.fill_diagonal(var_r, 0.0)
+            off_r2 = r_corr ** 2
+            np.fill_diagonal(off_r2, 0.0)
+            denom = float(np.sum(off_r2))
+            lam = float(np.sum(var_r)) / denom if denom > 1e-12 else 1.0
+            eff_alpha = max(0.10, min(0.85, lam))
+        else:
+            eff_alpha = 0.50
+    else:
+        eff_alpha = float(alpha)
+
+    shrunk = (1.0 - eff_alpha) * r_corr + eff_alpha * np.eye(p_taxa)
     theta = np.linalg.pinv(shrunk)
     diag_sqrt = np.sqrt(np.maximum(np.diag(theta), 1e-12))
     omega = -theta / np.outer(diag_sqrt, diag_sqrt)
@@ -106,7 +153,7 @@ def _ensemble_vote_matrix(
     counts: np.ndarray,
     pseudocount: float = 0.5,
     thresh_sparcc: float = 0.35,
-    thresh_partial: float = 0.25,
+    thresh_partial: float = 0.20,
     thresh_rank: float = 0.35,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return (signed_support_matrix, vote_count_matrix, r_sparcc, omega_part, rho_rank)."""
@@ -187,7 +234,14 @@ def infer_consensus_network(
         for j in range(i + 1, p_kept):
             sgn = int(base_sign[i, j])
             if sgn == 0:
-                continue
+                # Allow bootstrap-majority sign evaluation so threshold-free scoring does not cliff-drop
+                # borderline full-sample pairs that achieve strong bootstrap stability
+                if pos_boot_counts[i, j] > neg_boot_counts[i, j] and pos_boot_counts[i, j] > 0:
+                    sgn = 1
+                elif neg_boot_counts[i, j] > pos_boot_counts[i, j] and neg_boot_counts[i, j] > 0:
+                    sgn = -1
+                else:
+                    continue
             stab = (
                 float(pos_boot_counts[i, j]) / float(n_boot)
                 if sgn == 1

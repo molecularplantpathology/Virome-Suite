@@ -24,7 +24,7 @@ from viral_genome_tools.monomer_curator import (
     trim_concatemer_to_monomer,
 )
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 
 __all__ = [
     "__version__",

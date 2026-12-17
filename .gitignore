@@ -31,3 +31,19 @@ packages/*/*/*.egg-info/
 .coverage.*
 coverage.xml
 htmlcov/
+
+# --- Workstation migration hardening (added 2026-12-11, plan 2.2) ---
+# Benchmark data/results harness (~8 GB public SRA/RefSeq & run caches) + bundle
+Viro_pl/
+viro_pl_results_bundle.tar.gz
+
+# Release build & verification staging directories + coverage report
+dist_release/
+dist_release_*/
+dist_check/
+coverage.json
+
+# Internal meeting briefs, workstation migration plans & working manuscript drafts
+DR_SHWETA_MEETING_BRIEF_*.md
+WORKSTATION_SHIFT_AND_V1_0_0_MASTER_PLAN.md
+manuscript/

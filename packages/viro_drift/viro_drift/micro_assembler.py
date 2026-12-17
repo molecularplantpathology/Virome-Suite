@@ -71,19 +71,57 @@ def _build_dbg_and_extract_unitigs(
     for u in out_adj:
         out_adj[u].sort(key=lambda v: (-active_edges[(u, v)], v))
 
-    # Prune short dead-end tips (< 2*k bp) branching off higher-coverage nodes
+    # Prune multi-step dead-end tips (< k bp) and collapse simple 1-SNP bubbles off higher-coverage branches
     for u in list(out_adj.keys()):
-        if len(out_adj[u]) > 1:
-            best_v = out_adj[u][0]
-            best_cov = active_edges[(u, best_v)]
-            kept = [best_v]
-            for alt_v in out_adj[u][1:]:
-                if active_edges[(u, alt_v)] * 4 >= best_cov or len(out_adj.get(alt_v, [])) > 0:
-                    kept.append(alt_v)
-                else:
-                    in_deg[alt_v] -= 1
-                    active_edges.pop((u, alt_v), None)
-            out_adj[u] = kept
+        if len(out_adj[u]) <= 1:
+            continue
+        best_v = out_adj[u][0]
+        best_cov = active_edges.get((u, best_v), 0)
+        # Walk primary path up to k+3 steps to detect bubble convergence targets
+        primary_reach: Set[str] = {best_v}
+        p_curr = best_v
+        for _ in range(k + 3):
+            p_nexts = out_adj.get(p_curr, [])
+            if len(p_nexts) != 1:
+                break
+            p_curr = p_nexts[0]
+            primary_reach.add(p_curr)
+
+        kept = [best_v]
+        for alt_v in out_adj[u][1:]:
+            alt_cov = active_edges.get((u, alt_v), 0)
+            if alt_cov * 3 >= best_cov:
+                kept.append(alt_v)
+                continue
+            # Follow unbranched alternative arm up to k+3 steps to see if it is a dead-end tip or bubble
+            path_edges: List[Tuple[str, str]] = [(u, alt_v)]
+            curr = alt_v
+            prune = False
+            for _step in range(k + 3):
+                if curr in primary_reach:
+                    # Simple bubble rejoining higher-coverage primary path
+                    prune = True
+                    break
+                nexts = out_adj.get(curr, [])
+                if not nexts:
+                    # Short dead-end sequencing-error tip
+                    prune = True
+                    break
+                if len(nexts) > 1 or in_deg[curr] > 1:
+                    break
+                nxt = nexts[0]
+                path_edges.append((curr, nxt))
+                curr = nxt
+            if prune:
+                for eu, ev in path_edges:
+                    if (eu, ev) in active_edges:
+                        active_edges.pop((eu, ev), None)
+                        in_deg[ev] = max(0, in_deg[ev] - 1)
+                        if eu != u and ev in out_adj.get(eu, []):
+                            out_adj[eu].remove(ev)
+            else:
+                kept.append(alt_v)
+        out_adj[u] = kept
 
     visited_edges: Set[Tuple[str, str]] = set()
     contigs: List[Tuple[str, float, bool]] = []
@@ -152,15 +190,32 @@ def _deduplicate_rc_contigs(
     min_len: int,
     k: int = 21,
 ) -> List[Tuple[str, float, bool]]:
-    """Collapse reverse-complement twin contigs (including rotated circular cycles)."""
+    """Collapse reverse-complement twin and substring contigs in near-O(N) time."""
     filtered = [c for c in raw_contigs if len(c[0]) >= min_len]
     filtered.sort(key=lambda x: (-len(x[0]), -x[1], x[0]))
     kept: List[Tuple[str, float, bool]] = []
-    seen_linear: List[str] = []
+    seen_exact: Set[str] = set()
+    anchor_k = min(21, max(11, k))
+    # Map anchor k-mer -> indices of kept sequences containing that k-mer
+    anchor_to_seqs: Dict[str, List[int]] = {}
     seen_circular_doubled: List[str] = []
+
     for seq, cov, is_circ in filtered:
         rc = revcomp(seq)
-        if any(seq in s or rc in s for s in seen_linear):
+        if seq in seen_exact or rc in seen_exact:
+            continue
+        # Only test substring containment against kept contigs sharing the midpoint anchor k-mer
+        is_sub = False
+        if len(seq) >= anchor_k:
+            mid = (len(seq) - anchor_k) // 2
+            cand_indices = set(anchor_to_seqs.get(seq[mid : mid + anchor_k], ()))
+            cand_indices.update(anchor_to_seqs.get(rc[mid : mid + anchor_k], ()))
+            for ci in cand_indices:
+                longer = kept[ci][0]
+                if seq in longer or rc in longer:
+                    is_sub = True
+                    break
+        if is_sub:
             continue
         if is_circ and len(seq) > k:
             core = seq[: -(k - 1)] if seq[: k - 1] == seq[-(k - 1) :] else seq
@@ -168,8 +223,15 @@ def _deduplicate_rc_contigs(
             if any(core in dc or rc_core in dc for dc in seen_circular_doubled):
                 continue
             seen_circular_doubled.append(core + core)
+
+        idx = len(kept)
         kept.append((seq, cov, is_circ))
-        seen_linear.append(seq)
+        seen_exact.add(seq)
+        seen_exact.add(rc)
+        if len(seq) >= anchor_k:
+            step = max(1, min(anchor_k, len(seq) // 8))
+            for pos in range(0, len(seq) - anchor_k + 1, step):
+                anchor_to_seqs.setdefault(seq[pos : pos + anchor_k], []).append(idx)
     return kept
 
 
@@ -177,6 +239,7 @@ def assemble_viral_contigs(
     recruited_pairs: Iterable[Tuple[str, str, Optional[str]]],
     k_values: Optional[Tuple[int, ...]] = None,
     min_contig_len: int = 120,
+    min_depth: float = 0.0,
 ) -> List[AssembledContig]:
     """Assemble isolated viral reads across an adaptive odd-k cascade and select optimal contiguity."""
     strand_expanded_reads: List[str] = []
@@ -196,12 +259,17 @@ def assemble_viral_contigs(
     cascade = k_values or _choose_kmer_cascade(raw_reads)
     best_unitigs: List[Tuple[str, float, bool]] = []
     best_max_len = -1
+    eff_min_len = min(min_contig_len, max(len(r) for r in raw_reads)) if min_contig_len <= 120 else min_contig_len
 
     for k in cascade:
         if k % 2 == 0:
             k += 1  # Enforce odd k to prevent palindromic self-complement k-mers (`P0-VD-3`)
         unitigs = _build_dbg_and_extract_unitigs(strand_expanded_reads, k=k)
-        dedup = _deduplicate_rc_contigs(unitigs, min_len=min(min_contig_len, max(len(r) for r in raw_reads)), k=k)
+        dedup = _deduplicate_rc_contigs(unitigs, min_len=eff_min_len, k=k)
+        if min_depth > 0.0:
+            depth_filtered = [u for u in dedup if (u[1] / 2.0) >= min_depth]
+            if depth_filtered:
+                dedup = depth_filtered
         top_len = max((len(u[0]) for u in dedup), default=0)
         if top_len > best_max_len:
             best_max_len = top_len

@@ -58,11 +58,32 @@ MULTI_FAMILY_LANDMARK_REGISTRY: List[LandmarkMotif] = [
         description="Conserved circoviral rolling-circle replication origin nonanucleotide",
     ),
     LandmarkMotif(
+        family="Circoviridae",
+        genus="Circovirus",
+        landmark_name="Origin_Nonanucleotide_PCV2",
+        motif_seq="AAGTATTAC",
+        description="Canonical PCV2-type circoviral rolling-circle origin nonanucleotide (AAGTATT/AC)",
+    ),
+    LandmarkMotif(
         family="Nanoviridae",
         genus="Nanovirus",
         landmark_name="Origin_Nonanucleotide",
         motif_seq="TAGTATTAC",
         description="Conserved multipartite circular ssDNA origin nonanucleotide",
+    ),
+    LandmarkMotif(
+        family="Nanoviridae",
+        genus="Babuvirus",
+        landmark_name="Origin_Nonanucleotide_Babu",
+        motif_seq="TATTATTAC",
+        description="Canonical babuvirus (e.g., BBTV) rolling-circle origin nonanucleotide (TATTATT/AC)",
+    ),
+    LandmarkMotif(
+        family="Genomoviridae",
+        genus="Gemycircularvirus",
+        landmark_name="Origin_Nonanucleotide_Gemy",
+        motif_seq="TAATATTAT",
+        description="Canonical genomoviral (e.g., SsHADV-1) rolling-circle origin nonanucleotide (TAATATT/AT)",
     ),
 ]
 

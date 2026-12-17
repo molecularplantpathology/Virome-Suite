@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
-from viro_drift.host_partition import canonical_kmer
+from viro_drift.host_partition import canonical_kmer, revcomp
 from viro_drift.translation_bait import shannon_entropy_nt
 
 
@@ -25,7 +25,7 @@ def _extract_terminal_canonical_kmers(
     k: int,
     host_mask: Set[str],
     min_entropy: float = 1.30,
-    end_window: int = 35,
+    end_window: int = 40,
 ) -> Set[str]:
     """Extract canonical k-mers from 5' and 3' read ends (`P0-VD-3`)."""
     s = seq.upper()
@@ -58,13 +58,43 @@ def _all_canonical_kmers(seq: str, k: int) -> Set[str]:
     }
 
 
-def _estimate_frontier_branching(seqs: Iterable[str], k: int = 21) -> float:
+def _is_host_decoy_pair(r1: str, r2: Optional[str], host_mask: Set[str], k: int) -> bool:
+    if not host_mask:
+        return False
+    cks = _all_canonical_kmers(r1, k)
+    if r2:
+        cks |= _all_canonical_kmers(r2, k)
+    if not cks:
+        return False
+    return (len(cks & host_mask) / float(len(cks))) > 0.20
+
+
+def _find_bait_hit_kmer(seq: str, bait_oriented: Set[str], k: int, step: int) -> Optional[str]:
+    s = seq.upper()
+    n = len(s)
+    if n < k:
+        return None
+    last = n - k
+    for i in range(0, last + 1, step):
+        sub = s[i : i + k]
+        if sub in bait_oriented:
+            return sub
+    if step > 1 and (last % step) != 0:
+        sub = s[last:]
+        if sub in bait_oriented:
+            return sub
+    return None
+
+
+def _estimate_frontier_branching(seqs: Iterable[str], k: int = 21, max_seqs: int = 2000) -> float:
     """Compute mean out-degree on k-mer prefix -> suffix transitions to guard repeat runaway."""
     adj: Dict[str, Set[str]] = {}
     km1 = k - 1
     if km1 < 5:
         return 1.0
-    for seq in seqs:
+    for idx, seq in enumerate(seqs):
+        if idx >= max_seqs:
+            break
         s = seq.upper()
         for i in range(0, len(s) - k + 1):
             sub = s[i : i + k]
@@ -83,11 +113,15 @@ def iterative_recruit_reads(
     max_rounds: int = 5,
     min_growth_rate: float = 0.01,
     max_branching_degree: float = 4.0,
+    max_recruited_pairs: int = 50000,
+    max_kmer_fanout: int = 400,
 ) -> RecruitmentResult:
-    """Iteratively recruit paired mates and strand-aware overlapping reads (`P0-VD-3`)."""
-    pairs_map: Dict[str, Tuple[str, str, Optional[str]]] = {
-        rid: (rid, r1, r2) for rid, r1, r2 in all_candidate_pairs
-    }
+    """Iteratively recruit paired mates and strand-aware overlapping reads via streaming frontier scan (`P0-VD-3`).
+
+    Eliminates upfront full-metagenome k-mer inversion (`O(N_reads * L)` RAM -> `O(|frontier|)` RAM)
+    by indexing only active frontier bait k-mers (both orientations), auto-muting high-copy repeat k-mers
+    (`max_kmer_fanout`), and streaming unrecruited pairs.
+    """
     host_mask = host_kmer_mask or set()
 
     if not initial_seed_ids:
@@ -99,20 +133,20 @@ def iterative_recruit_reads(
             filtered_host_decoys_count=0,
         )
 
-    # Filter out any initial seeds that collide with host mask (>20% host k-mers)
-    recruited: Set[str] = set()
+    recruited_map: Dict[str, Tuple[str, str, Optional[str]]] = {}
+    unrecruited: List[Tuple[str, str, Optional[str]]] = []
     filtered_decoys = 0
-    for rid in initial_seed_ids:
-        if rid not in pairs_map:
-            continue
-        _, r1, r2 = pairs_map[rid]
-        c_kmers = _all_canonical_kmers(r1, k_nt) | (_all_canonical_kmers(r2, k_nt) if r2 else set())
-        if host_mask and c_kmers and (len(c_kmers & host_mask) / float(len(c_kmers))) > 0.20:
-            filtered_decoys += 1
-            continue
-        recruited.add(rid)
 
-    if not recruited:
+    for rid, r1, r2 in all_candidate_pairs:
+        if rid in initial_seed_ids:
+            if _is_host_decoy_pair(r1, r2, host_mask, k_nt):
+                filtered_decoys += 1
+            else:
+                recruited_map[rid] = (rid, r1, r2)
+        else:
+            unrecruited.append((rid, r1, r2))
+
+    if not recruited_map:
         return RecruitmentResult(
             recruited_pairs=[],
             rounds_executed=0,
@@ -121,63 +155,84 @@ def iterative_recruit_reads(
             filtered_host_decoys_count=filtered_decoys,
         )
 
-    # Pre-index unrecruited candidate reads by canonical k-mers for fast lookup
-    kmer_to_rids: Dict[str, Set[str]] = {}
-    read_host_flagged: Set[str] = set()
-    counted_decoy_rids: Set[str] = set()
-    for rid, (_, r1, r2) in pairs_map.items():
-        cks = _all_canonical_kmers(r1, k_nt)
-        if r2:
-            cks |= _all_canonical_kmers(r2, k_nt)
-        if host_mask and cks and (len(cks & host_mask) / float(len(cks))) > 0.20:
-            read_host_flagged.add(rid)
-        for ck in cks:
-            kmer_to_rids.setdefault(ck, set()).add(rid)
-
-    frontier: Set[str] = set(recruited)
-    per_round_counts: List[int] = [len(recruited)]
+    frontier: List[Tuple[str, str, Optional[str]]] = list(recruited_map.values())
+    per_round_counts: List[int] = [len(recruited_map)]
+    saturated_kmers: Set[str] = set()
     stop_reason = "MAX_ROUNDS_REACHED"
     rounds_done = 0
 
     for _round_idx in range(1, max_rounds + 1):
         rounds_done = _round_idx
         frontier_seqs: List[str] = []
-        bait_kmers: Set[str] = set()
-        for rid in frontier:
-            _, r1, r2 = pairs_map[rid]
+        bait_oriented: Set[str] = set()
+        for _rid, r1, r2 in frontier:
             frontier_seqs.append(r1)
-            bait_kmers |= _extract_terminal_canonical_kmers(r1, k_nt, host_mask)
+            for ck in _extract_terminal_canonical_kmers(r1, k_nt, host_mask):
+                if ck not in saturated_kmers:
+                    bait_oriented.add(ck)
+                    bait_oriented.add(revcomp(ck))
             if r2:
                 frontier_seqs.append(r2)
-                bait_kmers |= _extract_terminal_canonical_kmers(r2, k_nt, host_mask)
+                for ck in _extract_terminal_canonical_kmers(r2, k_nt, host_mask):
+                    if ck not in saturated_kmers:
+                        bait_oriented.add(ck)
+                        bait_oriented.add(revcomp(ck))
+
+        if not bait_oriented:
+            stop_reason = "GROWTH_PLATEAU_REACHED"
+            break
 
         if _estimate_frontier_branching(frontier_seqs, k=min(k_nt, 17)) > max_branching_degree:
             stop_reason = "BRANCHING_CEILING_EXCEEDED"
             break
 
-        newly_added: Set[str] = set()
-        for bk in bait_kmers:
-            for cand_rid in kmer_to_rids.get(bk, ()):
-                if cand_rid in recruited:
-                    continue
-                if cand_rid in read_host_flagged:
-                    if cand_rid not in counted_decoy_rids:
-                        counted_decoy_rids.add(cand_rid)
-                        filtered_decoys += 1
-                    continue
-                newly_added.add(cand_rid)
+        # Stride-1 for small pools (<5k pairs), stride-4 for large metagenomes (guarantees >=24 bp overlap hit)
+        scan_step = 4 if len(unrecruited) > 5000 else 1
+        newly_added: List[Tuple[str, str, Optional[str]]] = []
+        still_unrecruited: List[Tuple[str, str, Optional[str]]] = []
+        kmer_hits: Dict[str, int] = {}
+        ceiling_hit = False
 
-        prev_count = len(recruited)
-        recruited |= newly_added
-        per_round_counts.append(len(recruited))
+        for pair in unrecruited:
+            rid, r1, r2 = pair
+            if ceiling_hit or not bait_oriented:
+                still_unrecruited.append(pair)
+                continue
+            hit_k = _find_bait_hit_kmer(r1, bait_oriented, k_nt, scan_step)
+            if hit_k is None and r2 is not None:
+                hit_k = _find_bait_hit_kmer(r2, bait_oriented, k_nt, scan_step)
+            if hit_k is None:
+                still_unrecruited.append(pair)
+                continue
+            if _is_host_decoy_pair(r1, r2, host_mask, k_nt):
+                filtered_decoys += 1
+                continue
+            recruited_map[rid] = pair
+            newly_added.append(pair)
+            ck_hit = canonical_kmer(hit_k)
+            cnt = kmer_hits.get(ck_hit, 0) + 1
+            kmer_hits[ck_hit] = cnt
+            if cnt >= max_kmer_fanout:
+                saturated_kmers.add(ck_hit)
+                bait_oriented.discard(ck_hit)
+                bait_oriented.discard(revcomp(ck_hit))
+            if len(recruited_map) >= max_recruited_pairs:
+                ceiling_hit = True
+
+        unrecruited = still_unrecruited
+        prev_count = per_round_counts[-1]
+        per_round_counts.append(len(recruited_map))
         growth = len(newly_added) / float(max(1, prev_count))
 
+        if ceiling_hit:
+            stop_reason = "MAX_RECRUITED_CEILING"
+            break
         if growth < min_growth_rate:
             stop_reason = "GROWTH_PLATEAU_REACHED"
             break
         frontier = newly_added
 
-    ordered_pairs = [pairs_map[rid] for rid in sorted(recruited)]
+    ordered_pairs = [recruited_map[rid] for rid in sorted(recruited_map)]
     return RecruitmentResult(
         recruited_pairs=ordered_pairs,
         rounds_executed=rounds_done,

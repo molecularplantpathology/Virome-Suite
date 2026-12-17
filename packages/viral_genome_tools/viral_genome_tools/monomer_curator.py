@@ -61,7 +61,26 @@ def detect_terminal_inverted_repeat(
         matches_tir = sum(1 for a, b in zip(s[:w], rc_full[:w]) if a == b)
         best_tir_id = max(best_tir_id, matches_tir / float(w))
 
-    return best_tir_id >= min_identity and best_tir_id > best_dtr_id
+    if best_tir_id >= min_identity and best_tir_id > best_dtr_id:
+        return True
+
+    # Subterminal / assembler-clipped ITR detector (handles SPAdes/MEGAHIT clipping 20-80 bp off
+    # terminal inverted repeats, including self-palindromic parvoviral T-hairpins such as AAV2/AAV3)
+    k_sub = 15
+    sub_w = min(max_arm, n // 4)
+    if sub_w >= max(min_arm, k_sub + 25):
+        p5 = s[:sub_w]
+        p3 = s[-sub_w:]
+        p3_rc = revcomp(p3)
+        km5 = {p5[i : i + k_sub] for i in range(len(p5) - k_sub + 1) if "N" not in p5[i : i + k_sub]}
+        km3 = {p3[i : i + k_sub] for i in range(len(p3) - k_sub + 1) if "N" not in p3[i : i + k_sub]}
+        km3_rc = {p3_rc[i : i + k_sub] for i in range(len(p3_rc) - k_sub + 1) if "N" not in p3_rc[i : i + k_sub]}
+        tir_k = len(km5 & km3_rc)
+        dtr_k = len(km5 & km3)
+        if tir_k >= 20 and tir_k >= int(0.50 * dtr_k):
+            return True
+
+    return False
 
 
 def _banded_prefix_suffix_identity(

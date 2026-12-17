@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "viralbio-reporting"
-version = "0.1.0"
+version = "1.0.0"
 description = "Seamless circular wraparound ORF annotation, SHA-256 provenance logging, and NCBI GenBank submission builder"
 readme = "README.md"
 requires-python = ">=3.10"

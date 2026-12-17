@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import csv
+import gzip
 import hashlib
 import json
 import pathlib
@@ -15,10 +16,17 @@ from orchestrator import __version__
 from orchestrator.schemas import AppendOnlyProvenanceLog
 
 
+def _open_seq_file(path: pathlib.Path):
+    if path.suffix.lower() == ".gz":
+        return gzip.open(str(path), "rt", encoding="utf-8")
+    return path.open("r", encoding="utf-8")
+
+
 def _detect_seq_fmt(path: pathlib.Path) -> str:
-    if path.suffix.lower() in (".fq", ".fastq"):
+    name = path.name.lower()
+    if name.endswith((".fq", ".fastq", ".fq.gz", ".fastq.gz")):
         return "fastq"
-    with path.open("r", encoding="utf-8") as fh:
+    with _open_seq_file(path) as fh:
         first = fh.readline().strip()
     return "fastq" if first.startswith("@") else "fasta"
 
@@ -74,31 +82,32 @@ def _build_replicate_pileup_tsv(
             if rp is None or not rp.exists():
                 continue
             fmt = _detect_seq_fmt(rp)
-            for rec in SeqIO.parse(str(rp), fmt):
-                raw_s = str(rec.seq).upper()
-                for cand in (raw_s, _revcomp(raw_s)):
-                    start_ref: Optional[int] = None
-                    for off in (0, max(0, len(cand) - k_anchor), len(cand) // 2):
-                        if off + k_anchor <= len(cand):
-                            hit = anchor_pos.get(cand[off : off + k_anchor])
-                            if hit is not None:
-                                cand_start = hit - off
-                                if 0 <= cand_start and cand_start + len(cand) <= g_len:
-                                    start_ref = cand_start
-                                    break
-                    if start_ref is None:
-                        continue
-                    mismatches = sum(
-                        1 for a, b in zip(cand, ref[start_ref : start_ref + len(cand)]) if a != b
-                    )
-                    if mismatches <= max(2, int(0.08 * len(cand))):
-                        for j, ch in enumerate(cand):
-                            if ch in "ACGT":
-                                p_idx = start_ref + j
-                                depths[rep_idx][p_idx] += 1
-                                if ch != ref[p_idx]:
-                                    alt_counts[rep_idx][p_idx][ch] += 1
-                        break
+            with _open_seq_file(rp) as rfh:
+                for rec in SeqIO.parse(rfh, fmt):
+                    raw_s = str(rec.seq).upper()
+                    for cand in (raw_s, _revcomp(raw_s)):
+                        start_ref: Optional[int] = None
+                        for off in (0, max(0, len(cand) - k_anchor), len(cand) // 2):
+                            if off + k_anchor <= len(cand):
+                                hit = anchor_pos.get(cand[off : off + k_anchor])
+                                if hit is not None:
+                                    cand_start = hit - off
+                                    if 0 <= cand_start and cand_start + len(cand) <= g_len:
+                                        start_ref = cand_start
+                                        break
+                        if start_ref is None:
+                            continue
+                        mismatches = sum(
+                            1 for a, b in zip(cand, ref[start_ref : start_ref + len(cand)]) if a != b
+                        )
+                        if mismatches <= max(2, int(0.08 * len(cand))):
+                            for j, ch in enumerate(cand):
+                                if ch in "ACGT":
+                                    p_idx = start_ref + j
+                                    depths[rep_idx][p_idx] += 1
+                                    if ch != ref[p_idx]:
+                                        alt_counts[rep_idx][p_idx][ch] += 1
+                            break
 
     rows: List[Dict[str, Any]] = []
     bg_added = 0
@@ -151,6 +160,8 @@ def execute_end_to_end_pipeline(
     host_path: Optional[pathlib.Path] = None,
     replicate_manifest: Optional[pathlib.Path] = None,
     cohort_counts: Optional[pathlib.Path] = None,
+    min_annotate_len: int = 500,
+    max_annotated_contigs: int = 50,
 ) -> Dict[str, Any]:
     """Orchestrate single-sample `viro_drift` -> `viral_genome_tools` -> `viralbio_reporting` (+ optional variants & networks)."""
     from viral_genome_tools.cli import main as vgt_main
@@ -205,9 +216,15 @@ def execute_end_to_end_pipeline(
             prov.append_event("stage2_curation", "viral-genome-tools", __version__, cand_hash, cur_hash)
 
     # Stage 3: Functional Branching -> Seam-Aware Annotation (`viralbio-reporting`)
+    # Filter short micro-contigs (< min_annotate_len) and cap annotation fan-out to prevent inode explosion
     annot_dir = output_dir / "03_annotation_genbank"
+    annot_candidates = [rec for rec in curated_records if len(rec.seq) >= min_annotate_len]
+    annot_candidates.sort(
+        key=lambda r: (0 if "topology=circular_candidate" in r.description else 1, -len(r.seq))
+    )
+    selected_for_annot = annot_candidates[:max_annotated_contigs]
     annotated_count = 0
-    for rec in curated_records:
+    for rec in selected_for_annot:
         desc = rec.description
         topo = "linear" if "topology=linear_candidate" in desc else "circular"
         rec_fa = annot_dir / f"{rec.id}_input.fasta"
@@ -219,6 +236,7 @@ def execute_end_to_end_pipeline(
         if rc_vbr == 0:
             annotated_count += 1
     stage_status["annotated_genomes"] = annotated_count
+    stage_status["skipped_short_or_excess_contigs"] = max(0, len(curated_records) - len(selected_for_annot))
 
     # Stage 4 (Optional): Replicate Intra-Host Variant Profiling (`quasispecies-profiler`)
     if replicate_manifest is not None and replicate_manifest.exists():
@@ -357,11 +375,15 @@ def execute_cohort_pipeline(
             replicate_manifest=explicit_manifest,
         )
 
-        # Register curated genomes into cohort-wide non-redundant reference catalog (deduplicate exact sequences)
+        # Register curated genomes (>= 500 bp, top 50) into cohort-wide non-redundant reference catalog
         cur_fa = s_dir / "02_genome_curation" / "curated_genomes.fasta"
         sample_curated: List[Tuple[str, str]] = []
         if cur_fa.exists():
-            for rec in SeqIO.parse(str(cur_fa), "fasta"):
+            parsed_cur = [r for r in SeqIO.parse(str(cur_fa), "fasta") if len(r.seq) >= 500]
+            parsed_cur.sort(
+                key=lambda r: (0 if "topology=circular_candidate" in r.description else 1, -len(r.seq))
+            )
+            for rec in parsed_cur[:50]:
                 seq_u = str(rec.seq).upper()
                 sample_curated.append((rec.id, seq_u))
                 if seq_u not in catalog_seqs.values():
@@ -420,14 +442,15 @@ def execute_cohort_pipeline(
             row_counts = [0] * len(taxa_list)
             for fpath in sample_read_files[sid]:
                 fmt = _detect_seq_fmt(fpath)
-                for rec in SeqIO.parse(str(fpath), fmt):
-                    s = str(rec.seq).upper()
-                    if len(s) < 21:
-                        continue
-                    probe_kmers = {s[0:21], s[len(s) // 2 : len(s) // 2 + 21], s[-21:]}
-                    for t_idx, t_name in enumerate(taxa_list):
-                        if probe_kmers & taxon_kmers[t_name]:
-                            row_counts[t_idx] += 1
+                with _open_seq_file(fpath) as sfh:
+                    for rec in SeqIO.parse(sfh, fmt):
+                        s = str(rec.seq).upper()
+                        if len(s) < 21:
+                            continue
+                        probe_kmers = {s[0:21], s[len(s) // 2 : len(s) // 2 + 21], s[-21:]}
+                        for t_idx, t_name in enumerate(taxa_list):
+                            if probe_kmers & taxon_kmers[t_name]:
+                                row_counts[t_idx] += 1
             writer.writerow([sid] + row_counts)
 
     counts_hash = hashlib.sha256(counts_tsv.read_bytes()).hexdigest()[:16]

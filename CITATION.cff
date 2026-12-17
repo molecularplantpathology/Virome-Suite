@@ -2,7 +2,8 @@ cff-version: 1.2.0
 title: "Virome-Suite: Modular Python Ecosystem for Viral Discovery, Circular Genome Curation, Quasispecies Profiling, Seam-Aware Annotation, and Co-Occurrence Networks"
 message: "If you use Virome-Suite or its constituent packages in your research, please cite this software."
 type: software
-version: "0.1.0"
+version: "1.0.0"
+date-released: "2026-12-17"
 license: MIT
 repository-code: "https://github.com/molecularplantpathology/Virome-Suite"
 url: "https://github.com/molecularplantpathology/Virome-Suite"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import hashlib
 import json
 import pathlib
@@ -24,18 +25,33 @@ from viral_genome_tools.landmark_rotator import rotate_to_landmark
 from viral_genome_tools.monomer_curator import revcomp, trim_concatemer_to_monomer
 
 
+def _open_seq_file(path: pathlib.Path):
+    if path.suffix.lower() == ".gz":
+        return gzip.open(str(path), "rt", encoding="utf-8")
+    return path.open("r", encoding="utf-8")
+
+
+def _detect_seq_fmt(path: pathlib.Path) -> str:
+    name = path.name.lower()
+    if name.endswith((".fq", ".fastq", ".fq.gz", ".fastq.gz")):
+        return "fastq"
+    return "fasta"
+
+
 def _load_reads(
     r1_path: Optional[pathlib.Path],
     r2_path: Optional[pathlib.Path],
 ) -> List[Tuple[str, str, Optional[str]]]:
     if r1_path is None:
         return []
-    fmt1 = "fastq" if r1_path.suffix.lower() in (".fq", ".fastq") else "fasta"
-    recs1 = list(SeqIO.parse(str(r1_path), fmt1))
+    fmt1 = _detect_seq_fmt(r1_path)
+    with _open_seq_file(r1_path) as h1:
+        recs1 = list(SeqIO.parse(h1, fmt1))
     if r2_path is None:
         return [(r.id, str(r.seq), None) for r in recs1]
-    fmt2 = "fastq" if r2_path.suffix.lower() in (".fq", ".fastq") else "fasta"
-    recs2 = list(SeqIO.parse(str(r2_path), fmt2))
+    fmt2 = _detect_seq_fmt(r2_path)
+    with _open_seq_file(r2_path) as h2:
+        recs2 = list(SeqIO.parse(h2, fmt2))
     return [(a.id, str(a.seq), str(b.seq)) for a, b in zip(recs1, recs2)]
 
 
@@ -112,30 +128,31 @@ def main(argv: Optional[List[str]] = None) -> int:
                     lm_family = "Linear_TIR"
                     lm_score = 0.0
                     ori_mode = "linear_unmodified"
-                else:
-                    # Stage 2: Multi-Family Landmark Rotation (`P0-VGT-2`)
+                    e_score = 0.0
+                    p_flank = None
+                    decision = TopologyDecision.LINEAR_CANDIDATE
+                    d_med = 0.0
+                elif read_pairs:
+                    # Stage 2a: Detect landmark without applying rotation before physical seam validation
+                    # (prevents rotating unverified linear contigs to internal ORFs where linear reads span)
                     rot_res = rotate_to_landmark(trim_res.monomer_seq, custom_motif=args.custom_motif)
-                    final_seq = rot_res.rotated_seq
-                    lm_name = rot_res.landmark_name
-                    lm_family = rot_res.matched_family
-                    lm_score = rot_res.landmark_score
-                    ori_mode = rot_res.orientation_mode
-
-                cur_hash = hashlib.sha256(final_seq.encode("utf-8")).hexdigest()[:16]
-
-                # Stage 3: Read-Geometry E_junction & Orthogonal P_flank (`P1-VGT-3`)
-                if read_pairs and not trim_res.has_terminal_inverted_repeat:
-                    ev = profile_reads_across_seam(final_seq, read_pairs, host_kmers=host_kmers)
+                    # Stage 3: Read-Geometry E_junction & Orthogonal P_flank on the UNROTATED monomer seam
+                    ev = profile_reads_across_seam(trim_res.monomer_seq, read_pairs, host_kmers=host_kmers)
+                    has_physical_seam = ev.n_split > 0 or ev.n_spanning_pairs > 0 or trim_res.was_trimmed
+                    eff_lm_score = rot_res.landmark_score if has_physical_seam else 0.0
                     e_score, _ = compute_e_junction_score(
                         n_split=ev.n_split,
                         n_spanning_pairs=ev.n_spanning_pairs,
                         d_origin=ev.d_origin,
                         d_median=ev.d_median,
-                        landmark_score=lm_score,
+                        landmark_score=eff_lm_score,
                         read_length=ev.read_length,
                         mean_insert_size=args.insert_size,
                     )
-                    p_flank = compute_host_flank_ratio(ev.n_split, ev.n_host_viral_chimera)
+                    p_flank = compute_host_flank_ratio(
+                        ev.n_split + ev.n_spanning_pairs,
+                        ev.n_host_viral_chimera,
+                    )
                     decision = classify_topology(
                         e_junction_score=e_score,
                         d_median=ev.d_median,
@@ -143,13 +160,28 @@ def main(argv: Optional[List[str]] = None) -> int:
                         has_tir=False,
                     )
                     d_med = round(ev.d_median, 2)
-                elif trim_res.has_terminal_inverted_repeat:
-                    e_score = 0.0
-                    p_flank = None
-                    decision = TopologyDecision.LINEAR_CANDIDATE
-                    d_med = 0.0
+                    # Stage 2b: Apply circular landmark rotation ONLY to circular/trimmed contigs
+                    if decision in (
+                        TopologyDecision.CIRCULAR_CANDIDATE,
+                        TopologyDecision.MIXED_OR_CONFLICTED,
+                    ) or trim_res.was_trimmed:
+                        final_seq = rot_res.rotated_seq
+                        lm_name = rot_res.landmark_name
+                        lm_family = rot_res.matched_family
+                        ori_mode = rot_res.orientation_mode
+                    else:
+                        final_seq = trim_res.monomer_seq
+                        lm_name = "none_linear_unrotated"
+                        lm_family = "Unclassified"
+                        ori_mode = "linear_unmodified"
                 else:
-                    # Assembly-only mode (no FASTQ reads provided): score structural DTR + landmark, abstain on read-level topology
+                    # Assembly-only mode (no FASTQ reads provided): canonicalize monomer, abstain on read-level topology
+                    rot_res = rotate_to_landmark(trim_res.monomer_seq, custom_motif=args.custom_motif)
+                    final_seq = rot_res.rotated_seq
+                    lm_name = rot_res.landmark_name
+                    lm_family = rot_res.matched_family
+                    lm_score = rot_res.landmark_score
+                    ori_mode = rot_res.orientation_mode
                     e_score, _ = compute_e_junction_score(
                         n_split=0,
                         n_spanning_pairs=0,
@@ -160,6 +192,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     p_flank = None
                     decision = TopologyDecision.UNRESOLVED_TOPOLOGY
                     d_med = 0.0
+
+                cur_hash = hashlib.sha256(final_seq.encode("utf-8")).hexdigest()[:16]
 
                 fa_out.write(
                     f">{rec.id} length={len(final_seq)} topology={decision.value} "

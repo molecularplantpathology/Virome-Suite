@@ -171,16 +171,25 @@ def profile_reads_across_seam(
 
     def _locate_on_doubled(read_seq: str) -> Optional[Tuple[int, int]]:
         r = read_seq.upper()
+        rl = len(r)
         for candidate in (r, revcomp(r)):
             anchor = candidate[:k_anchor]
             pos = doubled.find(anchor)
             if pos != -1 and pos < g_len:
-                end = pos + len(candidate)
+                end = pos + rl
                 if end <= len(doubled):
                     # Verify >=90% match
                     m = sum(1 for a, b in zip(candidate, doubled[pos:end]) if a == b)
-                    if m >= 0.90 * len(candidate):
+                    if m >= 0.90 * rl:
                         return pos, end
+                    # Split-anchor seam check for circular assemblies with a small (1-15 bp) contig-break indel
+                    if pos <= (g_len - k_anchor) and end >= (g_len + k_anchor):
+                        tail_anchor = candidate[-k_anchor:]
+                        tail_pos = s.find(tail_anchor, 0, min(g_len, rl + 20))
+                        if tail_pos != -1:
+                            implied_len = (g_len - pos) + tail_pos + k_anchor
+                            if abs(implied_len - rl) <= 15:
+                                return pos, end
         return None
 
     def _has_host_anchor(read_seq: str) -> bool:
@@ -217,8 +226,19 @@ def profile_reads_across_seam(
         if loc1 is not None and loc2 is not None:
             st1, en1 = loc1
             st2, en2 = loc2
-            # Spanning pair: one mate strictly before g_len (in 3' end of monomer), one mate in Revolution 2 (>= g_len)
-            if (en1 <= g_len and st2 >= g_len and (en2 - st1) <= 1000) or (
+            # Spanning pair across circular seam: one mate strictly near 3' end (en_hi <= g_len),
+            # the other near 5' start (st_lo < st_hi), such that the wrapped circular insert across
+            # g_len is <= 1000 bp and strictly shorter than their linear distance along [0, g_len).
+            if en1 <= g_len and en2 <= g_len:
+                if st1 > st2:
+                    st_hi, en_hi, st_lo, en_lo = st1, en1, st2, en2
+                else:
+                    st_hi, en_hi, st_lo, en_lo = st2, en2, st1, en1
+                wrapped_span = (g_len + en_lo) - st_hi
+                linear_span = en_hi - st_lo
+                if 0 < wrapped_span <= 1000 and wrapped_span < linear_span and linear_span > 600:
+                    n_span += 1
+            elif (en1 <= g_len and st2 >= g_len and (en2 - st1) <= 1000) or (
                 en2 <= g_len and st1 >= g_len and (en1 - st2) <= 1000
             ):
                 n_span += 1

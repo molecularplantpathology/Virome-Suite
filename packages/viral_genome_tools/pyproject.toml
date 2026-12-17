@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "viral-genome-tools"
-version = "0.1.0"
+version = "1.0.0"
 description = "Circular viral concatemer monomerization, ICTV landmark rotation, and physical circular junction scoring"
 readme = "README.md"
 requires-python = ">=3.10"

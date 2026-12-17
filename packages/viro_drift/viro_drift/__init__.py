@@ -11,7 +11,7 @@ from viro_drift.translation_bait import (
     translate_6frames,
 )
 
-__version__ = "0.1.0"
+__version__ = "1.0.0"
 
 __all__ = [
     "__version__",

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quasispecies-profiler"
-version = "0.1.0"
+version = "1.0.0"
 description = "Replicate-aware Beta-Binomial intra-host viral variant caller and diversity profiler"
 readme = "README.md"
 requires-python = ">=3.10"

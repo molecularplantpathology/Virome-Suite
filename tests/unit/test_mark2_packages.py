@@ -171,7 +171,7 @@ def test_T0_1_ast_static_import_isolation() -> None:
 
 
 def test_T0_2_wheel_namespace_ownership_and_versions() -> None:
-    """T0.2: Each Choice B `pyproject.toml` owns strictly its own namespace at v0.1.0 (`P0-PKG-1`)."""
+    """T0.2: Each Choice B `pyproject.toml` owns strictly its own namespace at v1.0.0 (`P0-PKG-1`)."""
     expected = {
         ROOT_DIR / "packages" / "viro_drift" / "pyproject.toml": ("viro-drift", 'packages = ["viro_drift"]'),
         ROOT_DIR / "packages" / "viral_genome_tools" / "pyproject.toml": (
@@ -195,7 +195,7 @@ def test_T0_2_wheel_namespace_ownership_and_versions() -> None:
     for toml_path, (dist_name, pkg_decl) in expected.items():
         text = toml_path.read_text(encoding="utf-8")
         assert f'name = "{dist_name}"' in text
-        assert 'version = "0.1.0"' in text
+        assert 'version = "1.0.0"' in text
         assert pkg_decl in text
 
 
